@@ -46,6 +46,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -76,9 +78,16 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-static uint16_t adc_buf[BUF_LEN];            /* [ch0, ch1, ch0, ch1, ...] 인터리브 */
-static volatile uint32_t avg_ch[N_CH];       /* 최근 절반 버퍼의 채널별 평균 */
+static uint16_t adc_buf[BUF_LEN];
+static volatile uint32_t avg_ch[N_CH];
 static volatile uint32_t half_events, full_events;
+
+static volatile uint8_t auto_mode = 1;
+static volatile uint32_t manual_duty = 50;
+static volatile uint32_t limit_mv = 2500;
+
+static char rx_buf[64];
+static uint8_t rx_index = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -101,23 +110,101 @@ static void process_half(const uint16_t *p)
     uint32_t sum = 0;
 
     for (uint32_t i = 0; i < N_SCAN; i++)
-    {
-        sum += p[i];
+    {    sum += p[i];
     }
     avg_ch[0] = sum / N_SCAN;
-    uint32_t pwm = (avg_ch[0] * 3600U) / 4095U;
+    uint32_t mv = (avg_ch[0] * 3300U) / 4095U;
+    uint32_t pwm;
+    if (auto_mode == 1)
+    { pwm = (avg_ch[0] * 3600U) / 4095U;
+    }
+    else
+    { pwm = (manual_duty * 3600U) / 100U;
+    }
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, pwm);
-    if (avg_ch[0] >= 3103U)
+    if (mv >= limit_mv)
+    { HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+    }
+    else
+    { HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+    }
+}
+
+static void uart_print(const char *s)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t *)s,
+                      strlen(s), 100);
+}
+
+static void process_command(char *cmd)
+{
+    char reply[128];
+    char *end;
+    long value;
+
+    if (strcmp(cmd, "AUTO") == 0)
     {
-        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+        auto_mode = 1;
+        uart_print("OK: AUTO MODE\r\n");
+    }
+    else if (strncmp(cmd, "PWM ", 4) == 0)
+    {
+        value = strtol(cmd + 4, &end, 10);
+
+        if (end != cmd + 4 && *end == '\0'
+            && value >= 0 && value <= 100)
+        {
+            manual_duty = (uint32_t)value;
+            auto_mode = 0;
+            uart_print("OK: MANUAL PWM\r\n");
+        }
+        else
+        {
+            uart_print("ERROR: PWM 0~100\r\n");
+        }
+    }
+    else if (strncmp(cmd, "LIMIT ", 6) == 0)
+    {
+        value = strtol(cmd + 6, &end, 10);
+
+        if (end != cmd + 6 && *end == '\0'
+            && value >= 0 && value <= 3300)
+        {
+            limit_mv = (uint32_t)value;
+            uart_print("OK: LIMIT UPDATED\r\n");
+        }
+        else
+        {
+            uart_print("ERROR: LIMIT 0~3300\r\n");
+        }
+    }
+    else if (strcmp(cmd, "STATUS") == 0)
+    {
+        uint32_t adc = avg_ch[0];
+        uint32_t mv = adc * 3300U / 4095U;
+        uint32_t duty = auto_mode ?
+            adc * 100U / 4095U : manual_duty;
+
+        snprintf(reply, sizeof(reply),
+            "Mode=%s Voltage=%lu mV Duty=%lu%% Limit=%lu mV Warning=%s\r\n",
+            auto_mode ? "AUTO" : "MANUAL",
+            (unsigned long)mv,
+            (unsigned long)duty,
+            (unsigned long)limit_mv,
+            mv >= limit_mv ? "ON" : "OFF");
+
+        uart_print(reply);
+    }
+    else if (strcmp(cmd, "HELP") == 0)
+    {
+        uart_print("AUTO | PWM 0~100 | LIMIT 0~3300 | STATUS | HELP\r\n");
     }
     else
     {
-        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+        uart_print("ERROR: UNKNOWN COMMAND\r\n");
     }
 }
 /* USER CODE END 0 */
-
 /**
   * @brief  The application entry point.
   * @retval int
@@ -162,44 +249,90 @@ int main(void)
 __HAL_TIM_CLEAR_FLAG(&htim3, TIM_FLAG_UPDATE);
 
 if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
-    Error_Handler();            /* 인터럽트 없이 TRGO 만 사용 (TIM3->CR1.CEN = 1) */
+{
+    Error_Handler();
+}
+
+uart_print("\r\nSTM32 ADC-PWM Control System\r\n");
+uart_print("Type HELP for commands.\r\n");
+
+uint32_t last_report = HAL_GetTick();
+uint8_t rx_char;
+uint8_t rx_overflow = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
+
+   /* USER CODE BEGIN WHILE */
+while (1)
+{
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    HAL_Delay(1000);
 
-uint32_t adc = avg_ch[0];
-uint32_t mv = (adc * 3300U) / 4095U;
-uint32_t duty = (adc * 100U) / 4095U;
+    if (HAL_UART_Receive(&huart2, &rx_char, 1, 1) == HAL_OK)
+    {
+        if (rx_char == '\r' || rx_char == '\n')
+        {
+            if (rx_overflow)
+            {
+                uart_print("ERROR: COMMAND TOO LONG\r\n");
+            }
+            else if (rx_index > 0)
+            {
+                rx_buf[rx_index] = '\0';
+                process_command(rx_buf);
+            }
 
-uint32_t h = half_events, f = full_events;
+            rx_index = 0;
+            rx_overflow = 0;
+        }
+        else if (!rx_overflow)
+        {
+            if (rx_index < sizeof(rx_buf) - 1)
+            {
+                rx_buf[rx_index++] = rx_char;
+            }
+            else
+            {
+                rx_overflow = 1;
+            }
+        }
+    }
 
-int n = snprintf(msg, sizeof msg,
-    "ADC=%lu Voltage=%lu mV Duty=%lu%% Warning=%s DMA=%lu\r\n",
-    (unsigned long)adc,
-    (unsigned long)mv,
-    (unsigned long)duty,
-    adc >= 3103U ? "ON" : "OFF",
-    (unsigned long)((h - last_h) + (f - last_f)));
+    if (HAL_GetTick() - last_report >= 1000U)
+    {
+        last_report = HAL_GetTick();
 
-last_h = h;
-last_f = f;
+        uint32_t adc = avg_ch[0];
+        uint32_t mv = adc * 3300U / 4095U;
 
-if (n > 0 && n < sizeof msg)
-{
-    HAL_UART_Transmit(&huart2, (uint8_t *)msg,
-                     (uint16_t)n, 100);
-}
+        uint32_t duty = auto_mode ?
+            adc * 100U / 4095U : manual_duty;
+
+        uint32_t h = half_events;
+        uint32_t f = full_events;
+
+        int n = snprintf(msg, sizeof(msg),
+            "ADC=%lu Voltage=%lu mV Duty=%lu%% Warning=%s DMA=%lu\r\n",
+            (unsigned long)adc,
+            (unsigned long)mv,
+            (unsigned long)duty,
+            mv >= limit_mv ? "ON" : "OFF",
+            (unsigned long)((h - last_h) + (f - last_f)));
+
+        last_h = h;
+        last_f = f;
+
+        if (n > 0 && n < sizeof(msg))
+        {
+            HAL_UART_Transmit(&huart2,
+                (uint8_t *)msg, (uint16_t)n, 100);
+        }
+    }
 }
 /* USER CODE END 3 */
 }
-
 /**
   * @brief System Clock Configuration
   * @retval None
